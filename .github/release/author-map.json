@@ -1,0 +1,72 @@
+{
+  "people": [
+    {
+      "name": "Ben Upsavs",
+      "github": "benupsavs",
+      "emails": ["benupsavs@courier.com"]
+    },
+    {
+      "name": "Dana Silver",
+      "github": "danasilver",
+      "emails": ["dana@courier.com"]
+    },
+    {
+      "name": "Dan Tran",
+      "github": "GateauXD",
+      "slack": "U08J1RJ9YAZ",
+      "emails": ["dantrandev@gmail.com", "dantran@courier.com"]
+    },
+    {
+      "name": "Gabriel Lima",
+      "github": "Gabrielgvl",
+      "slack": "U08FY9J46SE",
+      "emails": [
+        "gabriel@courier.com",
+        "gabriel.lima@courier.com",
+        "gabriel@dev-server.honme.com",
+        "gvl_br@yahoo.com.br"
+      ]
+    },
+    {
+      "name": "Geraldo Junior",
+      "github": "gerjunior",
+      "slack": "U0884A9E71N",
+      "emails": ["geraldojuni@hotmail.com"]
+    },
+    {
+      "name": "Jonas Borjesson",
+      "github": "jonbo372",
+      "slack": "U07JPS1SZ6V",
+      "emails": ["jonas@courier.com", "jonas@jonasborjesson.com"]
+    },
+    {
+      "name": "Sam Rosignoli",
+      "github": "SamRosignoli",
+      "slack": "U08RXL4EFSP",
+      "emails": ["samuel.rosignoli@gmail.com"]
+    },
+    {
+      "name": "Kyle Muldoon",
+      "github": "KyleCodes",
+      "slack": "U084DSLPWDA",
+      "emails": ["kylemuldoon15@gmail.com"]
+    },
+    {
+      "name": "Mike Miller",
+      "github": "mikemilla",
+      "slack": "U03HKEM1DTL",
+      "emails": ["mike@mikemiller.design"]
+    },
+    {
+      "name": "Seth Carney",
+      "github": "scarney81",
+      "slack": "UP60W2U2H",
+      "emails": ["seth@courier.com"]
+    },
+    {
+      "name": "Eric Lee",
+      "github": "xehl",
+      "emails": ["eric95lee@gmail.com"]
+    }
+  ]
+}

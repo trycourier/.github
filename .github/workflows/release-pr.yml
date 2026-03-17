@@ -1,0 +1,425 @@
+name: Shared Release PR
+
+on:
+  workflow_call:
+    inputs:
+      repo_label:
+        description: "Short repository label used in Slack messages"
+        required: false
+        type: string
+        default: ""
+      base_branch:
+        description: "Release PR base branch"
+        required: false
+        type: string
+        default: "main"
+      source_branch:
+        description: "Branch used to cut the release PR"
+        required: false
+        type: string
+        default: "staging"
+      release_type:
+        description: "Version bump type"
+        required: false
+        type: string
+        default: "minor"
+      release_notes:
+        description: "Optional release notes to prepend to the PR body"
+        required: false
+        type: string
+        default: ""
+      skip_slack:
+        description: "Skip Slack notifications"
+        required: false
+        type: boolean
+        default: false
+      trigger_label:
+        description: "Original caller trigger label"
+        required: false
+        type: string
+        default: "workflow_dispatch"
+      notify_no_changes:
+        description: "Post Slack notification when scheduled release finds no changes"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      INFRA_UPDATE_TOKEN:
+        required: true
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  check-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      has_changes: ${{ steps.check.outputs.has_changes }}
+      commit_count: ${{ steps.check.outputs.commit_count }}
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          fetch-depth: 0
+          token: ${{ secrets.INFRA_UPDATE_TOKEN }}
+          ref: ${{ inputs.source_branch }}
+          path: repo
+
+      - name: Fetch base branch
+        working-directory: repo
+        run: |
+          git fetch origin "${{ inputs.base_branch }}:${{ inputs.base_branch }}"
+
+      - name: Check for changes between base and source
+        id: check
+        working-directory: repo
+        run: |
+          COMMIT_COUNT=$(git rev-list --count "${{ inputs.base_branch }}..${{ inputs.source_branch }}")
+          echo "commit_count=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
+
+          if [ "$COMMIT_COUNT" -gt 0 ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "Found $COMMIT_COUNT commits ahead of ${{ inputs.base_branch }}"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "No new commits in ${{ inputs.source_branch }}"
+          fi
+
+  create-release-pr:
+    runs-on: ubuntu-latest
+    needs: check-changes
+    if: needs.check-changes.outputs.has_changes == 'true' || inputs.trigger_label == 'workflow_dispatch'
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      branch_name: ${{ steps.release_branch.outputs.branch_name }}
+      pr_number: ${{ steps.upsert_pr.outputs.pr_number }}
+      pr_url: ${{ steps.upsert_pr.outputs.pr_url }}
+      version: ${{ steps.next_version.outputs.version }}
+      required_reviewers: ${{ steps.authors.outputs.required_reviewers }}
+      required_reviewers_json: ${{ steps.authors.outputs.required_reviewers_json }}
+      slack_mentions: ${{ steps.authors.outputs.slack_mentions }}
+      slack_audience: ${{ steps.authors.outputs.slack_audience }}
+      unmapped_authors: ${{ steps.authors.outputs.unmapped_authors }}
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          fetch-depth: 0
+          token: ${{ secrets.INFRA_UPDATE_TOKEN }}
+          path: repo
+
+      - name: Checkout shared workflow repository
+        uses: actions/checkout@v4
+        with:
+          repository: trycourier/.github
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          path: shared
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Fetch base and source branches
+        working-directory: repo
+        run: |
+          git fetch origin "${{ inputs.base_branch }}:${{ inputs.base_branch }}" || git fetch origin "${{ inputs.base_branch }}"
+          git fetch origin "${{ inputs.source_branch }}:${{ inputs.source_branch }}" || git fetch origin "${{ inputs.source_branch }}"
+
+      - name: Configure Git
+        working-directory: repo
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+
+      - name: Get current version from merge commits
+        id: current_version
+        working-directory: repo
+        run: |
+          VERSION=""
+          git checkout "${{ inputs.base_branch }}"
+          MERGE_COMMIT=$(git log --merges --grep="release-v" --pretty=format:"%s" -n 50 | head -1)
+
+          if [ -n "$MERGE_COMMIT" ]; then
+            VERSION=$(echo "$MERGE_COMMIT" | grep -oP 'release-v\K[0-9]+\.[0-9]+\.[0-9]+' || echo "")
+          fi
+
+          if [ -z "$VERSION" ]; then
+            VERSION="0.0.0"
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Calculate next version
+        id: next_version
+        run: |
+          CURRENT="${{ steps.current_version.outputs.version }}"
+          RELEASE_TYPE="${{ inputs.release_type }}"
+
+          if [ -z "$RELEASE_TYPE" ]; then
+            RELEASE_TYPE="minor"
+          fi
+
+          IFS='.' read -ra VERSION_PARTS <<< "$CURRENT"
+          MAJOR=${VERSION_PARTS[0]}
+          MINOR=${VERSION_PARTS[1]}
+          PATCH=${VERSION_PARTS[2]}
+
+          case "$RELEASE_TYPE" in
+            major)
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+              ;;
+            minor)
+              MINOR=$((MINOR + 1))
+              PATCH=0
+              ;;
+            patch)
+              PATCH=$((PATCH + 1))
+              ;;
+            *)
+              echo "Unsupported release type: $RELEASE_TYPE"
+              exit 1
+              ;;
+          esac
+
+          NEXT_VERSION="$MAJOR.$MINOR.$PATCH"
+          echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Next version will be: $NEXT_VERSION"
+
+      - name: Notify Slack - Starting
+        if: ${{ !inputs.skip_slack && secrets.SLACK_WEBHOOK_URL != '' }}
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          node shared/scripts/release/send-slack.js \
+            --kind start \
+            --webhook-url "$SLACK_WEBHOOK_URL" \
+            --repo-label "${{ inputs.repo_label || github.event.repository.name }}" \
+            --repository "${{ github.repository }}" \
+            --trigger-label "${{ inputs.trigger_label }}" \
+            --version "${{ steps.next_version.outputs.version }}" \
+            --commit-count "${{ needs.check-changes.outputs.commit_count }}"
+
+      - name: Sync release branch with source branch
+        id: release_branch
+        working-directory: repo
+        run: |
+          BRANCH_NAME="release-v${{ steps.next_version.outputs.version }}"
+          echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          git checkout "${{ inputs.source_branch }}"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH_NAME" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            git fetch origin "$BRANCH_NAME:$BRANCH_NAME"
+            git checkout "$BRANCH_NAME"
+            git merge --ff-only "${{ inputs.source_branch }}" || git merge --no-edit "${{ inputs.source_branch }}"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            git checkout -b "$BRANCH_NAME"
+          fi
+
+      - name: Generate release notes
+        working-directory: repo
+        run: |
+          COMMITS=$(git log "${{ inputs.base_branch }}..${{ steps.release_branch.outputs.branch_name }}" --oneline --no-merges | head -20)
+
+          cat > release_notes.md <<EOF
+          ## Release v${{ steps.next_version.outputs.version }}
+
+          **Release Date:** $(date +"%Y-%m-%d")
+
+          ### Changes
+
+          EOF
+
+          if [ -n "${{ inputs.release_notes }}" ]; then
+            echo "${{ inputs.release_notes }}" >> release_notes.md
+            echo "" >> release_notes.md
+          fi
+
+          echo "### Commits in this release:" >> release_notes.md
+          echo "$COMMITS" | while read -r line; do
+            if [ -n "$line" ]; then
+              echo "- $line" >> release_notes.md
+            fi
+          done
+
+      - name: Update changelog when present
+        working-directory: repo
+        run: |
+          if [ ! -f "CHANGELOG.md" ]; then
+            exit 0
+          fi
+
+          cp CHANGELOG.md CHANGELOG.md.bak
+          echo "# Changelog" > CHANGELOG.md
+          echo "" >> CHANGELOG.md
+          cat release_notes.md >> CHANGELOG.md
+          echo "" >> CHANGELOG.md
+          tail -n +2 CHANGELOG.md.bak >> CHANGELOG.md
+          rm -f CHANGELOG.md.bak
+
+          git add CHANGELOG.md
+          git commit -m "chore: bump version to v${{ steps.next_version.outputs.version }}" || echo "No changes to commit"
+
+      - name: Push release branch
+        working-directory: repo
+        run: |
+          git push origin "${{ steps.release_branch.outputs.branch_name }}"
+
+      - name: Upsert release pull request
+        id: upsert_pr
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_UPDATE_TOKEN }}
+        run: |
+          TITLE="Release v${{ steps.next_version.outputs.version }}"
+          BODY_FILE="release_notes.md"
+          BRANCH_NAME="${{ steps.release_branch.outputs.branch_name }}"
+
+          if ! gh label list | grep -q "^release$"; then
+            gh label create "release" --description "Release PR" --color "0366d6" || true
+          fi
+
+          PR_NUMBER=$(gh pr list --base "${{ inputs.base_branch }}" --head "$BRANCH_NAME" --json number --jq '.[0].number')
+
+          if [ -z "$PR_NUMBER" ] || [ "$PR_NUMBER" = "null" ]; then
+            gh pr create \
+              --base "${{ inputs.base_branch }}" \
+              --head "$BRANCH_NAME" \
+              --title "$TITLE" \
+              --body-file "$BODY_FILE" \
+              --label "release"
+            PR_STATUS="New PR Created"
+            PR_NUMBER=$(gh pr view "$BRANCH_NAME" --json number --jq '.number')
+          else
+            gh pr edit "$PR_NUMBER" --title "$TITLE" --body-file "$BODY_FILE" --add-label "release"
+            PR_STATUS="Updated Existing PR"
+          fi
+
+          PR_URL=$(gh pr view "$PR_NUMBER" --json url --jq '.url')
+
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "pr_status=$PR_STATUS" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve required release authors
+        id: authors
+        working-directory: repo
+        run: |
+          node ../shared/scripts/release/resolve-authors.js \
+            --mapping ../shared/.github/release/author-map.json \
+            --base-ref "${{ inputs.base_branch }}" \
+            --head-ref "${{ steps.release_branch.outputs.branch_name }}" \
+            --cwd "$PWD" \
+            --write-github-output
+
+      - name: Fail on unmapped authors
+        if: ${{ steps.authors.outputs.unmapped_authors != '' }}
+        run: |
+          echo "Missing GitHub mappings for human commit authors: ${{ steps.authors.outputs.unmapped_authors }}"
+          exit 1
+
+      - name: Request review from required authors
+        if: ${{ steps.authors.outputs.required_reviewers != '' }}
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_UPDATE_TOKEN }}
+        run: |
+          IFS=',' read -ra REVIEWERS <<< "${{ steps.authors.outputs.required_reviewers }}"
+          for reviewer in "${REVIEWERS[@]}"; do
+            gh pr edit "${{ steps.upsert_pr.outputs.pr_number }}" --add-reviewer "$reviewer" 2>/dev/null || echo "Could not add reviewer: $reviewer"
+          done
+
+      - name: Comment on updated release pull request
+        if: ${{ steps.upsert_pr.outputs.pr_status == 'Updated Existing PR' }}
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_UPDATE_TOKEN }}
+        run: |
+          gh pr comment "${{ steps.upsert_pr.outputs.pr_number }}" --body "🔄 Release workflow triggered again. Branch updated with latest changes from ${{ inputs.source_branch }}."
+
+      - name: Output summary
+        run: |
+          {
+            echo "## Release Summary"
+            echo "- **Current Version**: v${{ steps.current_version.outputs.version }}"
+            echo "- **Next Version**: v${{ steps.next_version.outputs.version }}"
+            echo "- **Branch**: ${{ steps.release_branch.outputs.branch_name }}"
+            echo "- **Base**: ${{ inputs.base_branch }}"
+            echo "- **Source**: ${{ inputs.source_branch }}"
+            echo "- **Status**: ${{ steps.upsert_pr.outputs.pr_status }}"
+            echo "- **PR**: ${{ steps.upsert_pr.outputs.pr_url }}"
+            echo "- **Required Reviewers**: ${{ steps.authors.outputs.required_reviewers || 'none' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify Slack - Success
+        if: ${{ !inputs.skip_slack && !failure() && secrets.SLACK_WEBHOOK_URL != '' }}
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          node shared/scripts/release/send-slack.js \
+            --kind success \
+            --webhook-url "$SLACK_WEBHOOK_URL" \
+            --repo-label "${{ inputs.repo_label || github.event.repository.name }}" \
+            --repository "${{ github.repository }}" \
+            --version "${{ steps.next_version.outputs.version }}" \
+            --commit-count "${{ needs.check-changes.outputs.commit_count }}" \
+            --pr-status "${{ steps.upsert_pr.outputs.pr_status }}" \
+            --pr-url "${{ steps.upsert_pr.outputs.pr_url }}" \
+            --audience "${{ steps.authors.outputs.slack_audience }}" \
+            --pending-reviewers "${{ steps.authors.outputs.required_reviewers }}"
+
+      - name: Notify Slack - Failure
+        if: ${{ !inputs.skip_slack && failure() && secrets.SLACK_WEBHOOK_URL != '' }}
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          node shared/scripts/release/send-slack.js \
+            --kind failure \
+            --webhook-url "$SLACK_WEBHOOK_URL" \
+            --repo-label "${{ inputs.repo_label || github.event.repository.name }}" \
+            --repository "${{ github.repository }}" \
+            --workflow-name "${{ github.workflow }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  notify-no-changes:
+    runs-on: ubuntu-latest
+    needs: check-changes
+    if: inputs.notify_no_changes && needs.check-changes.outputs.has_changes == 'false'
+    steps:
+      - name: Checkout shared workflow repository
+        uses: actions/checkout@v4
+        with:
+          repository: trycourier/.github
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          path: shared
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Notify Slack - No Changes
+        if: ${{ !inputs.skip_slack && secrets.SLACK_WEBHOOK_URL != '' }}
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          node shared/scripts/release/send-slack.js \
+            --kind no-changes \
+            --webhook-url "$SLACK_WEBHOOK_URL" \
+            --repo-label "${{ inputs.repo_label || github.event.repository.name }}" \
+            --repository "${{ github.repository }}"

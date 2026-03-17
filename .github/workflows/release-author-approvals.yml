@@ -1,0 +1,100 @@
+name: Release Author Approvals
+
+on:
+  workflow_call:
+    inputs:
+      base_ref:
+        description: "Base branch name"
+        required: false
+        type: string
+        default: "main"
+      head_ref:
+        description: "Head ref name"
+        required: true
+        type: string
+      head_sha:
+        description: "Head commit SHA"
+        required: true
+        type: string
+      pr_number:
+        description: "Pull request number"
+        required: true
+        type: string
+      is_release_pr:
+        description: "Whether this PR is a release PR"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      INFRA_UPDATE_TOKEN:
+        required: true
+
+jobs:
+  release-author-approvals:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Skip non-release pull requests
+        if: ${{ !inputs.is_release_pr }}
+        run: |
+          echo "This PR is not a release PR."
+          echo "release-author-approvals: skipped for non-release PR" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout caller repository
+        if: ${{ inputs.is_release_pr }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          fetch-depth: 0
+          token: ${{ secrets.INFRA_UPDATE_TOKEN }}
+          ref: ${{ inputs.head_sha }}
+          path: repo
+
+      - name: Checkout shared workflow repository
+        if: ${{ inputs.is_release_pr }}
+        uses: actions/checkout@v4
+        with:
+          repository: trycourier/.github
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          path: shared
+
+      - name: Setup Node
+        if: ${{ inputs.is_release_pr }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Fetch base branch
+        if: ${{ inputs.is_release_pr }}
+        working-directory: repo
+        run: |
+          git fetch origin "${{ inputs.base_ref }}:${{ inputs.base_ref }}" || git fetch origin "${{ inputs.base_ref }}"
+
+      - name: Validate required author approvals
+        if: ${{ inputs.is_release_pr }}
+        id: gate
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_UPDATE_TOKEN }}
+        run: |
+          node ../shared/scripts/release/validate-approvals.js \
+            --mapping ../shared/.github/release/author-map.json \
+            --base-ref "${{ inputs.base_ref }}" \
+            --head-ref "${{ inputs.head_sha }}" \
+            --head-sha "${{ inputs.head_sha }}" \
+            --pr-number "${{ inputs.pr_number }}" \
+            --repo "${{ github.repository }}" \
+            --cwd "$PWD" \
+            --write-github-output
+
+      - name: Output approval summary
+        if: ${{ inputs.is_release_pr }}
+        run: |
+          {
+            echo "## Release Author Approvals"
+            echo "- **Required Reviewers**: ${{ steps.gate.outputs.required_reviewers || 'none' }}"
+            echo "- **Pending Reviewers**: ${{ steps.gate.outputs.pending_reviewers || 'none' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
