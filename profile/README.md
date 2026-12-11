@@ -4,4 +4,4 @@ Courier is an out of box notification framework for engineers to optimize user e
 
 ### Get Started
 
-Documentation: https://www.courier.com/docs/
+Documentation: https://www.courier.com/docs/overview
